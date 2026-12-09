@@ -1,15 +1,13 @@
 /**
  * Host 侧：NPU 目标（仿真器 / 真机）运行入口
  * 与 kernel 放在同一编译单元，用 <<<>>> 语法下发任务（kernel 是手写 CCE，标了 __vector__，只走 AIV）。
- * 由毕昇编译器 bisheng --asc-aicore-lang --npu-arch=dav-3510 一次性完成 Host+Device 异构编译。
+ * 只用 ACL + libc：CANN 8.x 的 -x cce 不会自动链 libstdc++，这里刻意不用 STL。
  */
 #include "kernel_add.cce"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
-#include <cstring>
-#include <vector>
 #include "acl/acl.h"
 
 #define CHECK_ACL(expr)                                                              \
@@ -25,6 +23,9 @@
 int main()
 {
     const size_t byteSize = TOTAL_LENGTH * sizeof(uint16_t);
+    half *xHost = (half *)malloc(byteSize);
+    half *yHost = (half *)malloc(byteSize);
+    half *zHost = (half *)malloc(byteSize);
 
     CHECK_ACL(aclInit(nullptr));
     CHECK_ACL(aclrtSetDevice(0));
@@ -33,7 +34,6 @@ int main()
     CHECK_ACL(aclrtCreateContext(&context, 0));
     CHECK_ACL(aclrtCreateStream(&stream));
 
-    std::vector<half> xHost(TOTAL_LENGTH), yHost(TOTAL_LENGTH), zHost(TOTAL_LENGTH);
     for (int32_t i = 0; i < TOTAL_LENGTH; i++) {
         xHost[i] = (half)((float)(i % 17) * 0.5f);
         yHost[i] = (half)((float)(i % 13) * 0.25f);
@@ -44,14 +44,14 @@ int main()
     CHECK_ACL(aclrtMalloc((void **)&x, byteSize, ACL_MEM_MALLOC_HUGE_FIRST));
     CHECK_ACL(aclrtMalloc((void **)&y, byteSize, ACL_MEM_MALLOC_HUGE_FIRST));
     CHECK_ACL(aclrtMalloc((void **)&z, byteSize, ACL_MEM_MALLOC_HUGE_FIRST));
-    CHECK_ACL(aclrtMemcpy(x, byteSize, xHost.data(), byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
-    CHECK_ACL(aclrtMemcpy(y, byteSize, yHost.data(), byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
+    CHECK_ACL(aclrtMemcpy(x, byteSize, xHost, byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
+    CHECK_ACL(aclrtMemcpy(y, byteSize, yHost, byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
 
     printf("[NPU 仿真] 下发 add_custom kernel, blockDim=%d\n", BLOCK_NUM);
     add_custom<<<BLOCK_NUM, nullptr, stream>>>(x, y, z);
     CHECK_ACL(aclrtSynchronizeStream(stream));
 
-    CHECK_ACL(aclrtMemcpy(zHost.data(), byteSize, z, byteSize, ACL_MEMCPY_DEVICE_TO_HOST));
+    CHECK_ACL(aclrtMemcpy(zHost, byteSize, z, byteSize, ACL_MEMCPY_DEVICE_TO_HOST));
 
     int32_t errCount = 0;
     float maxDiff = 0.0f;
@@ -68,6 +68,9 @@ int main()
     aclrtFree(x);
     aclrtFree(y);
     aclrtFree(z);
+    free(xHost);
+    free(yHost);
+    free(zHost);
     aclrtDestroyStream(stream);
     aclrtDestroyContext(context);
     aclrtResetDevice(0);

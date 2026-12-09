@@ -1,10 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
-# 官方推荐路径（CANN 9.x）：ASC 语言 + CMAKE_ASC_RUN_MODE 切换运行模式
+# 官方推荐路径（CANN 8.1+）：ASC 语言 + CMAKE_ASC_RUN_MODE 切换运行模式
 #   cmake -DCMAKE_ASC_RUN_MODE=sim ..   NPU 域仿真（camodel，无需 NPU，有 cycle 数据）
 #   cmake -DCMAKE_ASC_RUN_MODE=npu ..   真机/上板
 # 需要先 source $ASCEND_HOME_PATH/set_env.sh（bisheng 靠 ASCEND_HOME_PATH 找 CANN）
+# cmake_build.sh 会把 ARCH 传进来；直接跑 cmake 时按环境变量 ARCH 取，缺省 950PR
 
-set(CMAKE_ASC_ARCHITECTURES "dav-3510" CACHE STRING "NPU 架构: dav-3510=950PR/950DT, dav-2201=910B/910_93")
+if(DEFINED ENV{ARCH})
+  set(_asc_arch_default "$ENV{ARCH}")
+else()
+  set(_asc_arch_default "dav-3510")
+endif()
+set(CMAKE_ASC_ARCHITECTURES "${_asc_arch_default}" CACHE STRING "NPU 架构: dav-3510=950PR/950DT, dav-2201=910B/910_93")
 list(APPEND CMAKE_MODULE_PATH "$ENV{ASCEND_HOME_PATH}/x86_64-linux/tikcpp/ascendc_kernel_cmake/asc_modules")
 
 find_package(ASC REQUIRED)

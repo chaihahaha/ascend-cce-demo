@@ -1,47 +1,120 @@
 #!/bin/bash
-# 统一环境解析：CANN 路径 / 芯片 -> 架构 / 宏 / 仿真器库路径
-# 三个构建脚本共同 source；换机器只需 export ASCEND_HOME、SOC_VERSION（都可省）
+# 环境解析：被其它脚本 source
+#   1. 定位 CANN   2. 芯片 -> 架构代数   3. 按工具链版本选编译器参数   4. 库路径
+# 可提前 export 覆盖：ASCEND_HOME（CANN 根目录）、SOC_VERSION（芯片型号）
+#
+# 同时兼容两种 CANN 布局：
+#   9.x : tools/bisheng_compiler/bin/bisheng          + tools/simulator/dav_3510/lib
+#   8.x : x86_64-linux/ccec_compiler/bin/bisheng      + x86_64-linux/simulator/<芯片名>/lib
 
-# ---------- 1. CANN 路径（9.x 布局：<path>/cann）----------
-if [ -z "$ASCEND_HOME" ]; then
+# ---------- 1. CANN 根目录 ----------
+if [ -z "${ASCEND_HOME:-}" ]; then
     for p in "$HOME/Ascend-9.2.1/cann" "$HOME/Ascend/cann" \
-             "/usr/local/Ascend/cann" "$HOME/Ascend/ascend-toolkit/latest"; do
-        [ -f "$p/set_env.sh" ] && [ -x "$p/tools/bisheng_compiler/bin/bisheng" ] && { ASCEND_HOME=$p; break; }
+             "$HOME/Ascend/ascend-toolkit/latest" \
+             "/usr/local/Ascend/cann" "/usr/local/Ascend/ascend-toolkit/latest"; do
+        [ -f "$p/set_env.sh" ] || [ -d "$p/compiler" ] || continue
+        { [ -x "$p/tools/bisheng_compiler/bin/bisheng" ] ||
+          [ -x "$p/x86_64-linux/ccec_compiler/bin/bisheng" ]; } && { ASCEND_HOME=$p; break; }
     done
 fi
 A=${ASCEND_HOME%/}
-[ -x "$A/tools/bisheng_compiler/bin/bisheng" ] || {
-    echo "[env] 找不到 CANN 9.x 的 bisheng。本工程走 CCE（dav-3510），需要 CANN ≥ 9.0（8.x 没有 950 支持）" >&2
-    echo "[env] 请 export ASCEND_HOME=<CANN 9.x 根目录，通常是 .../cann>" >&2
+
+# ---------- 2. 编译器 ----------
+DEV_BISHENG=
+for b in "$A/tools/bisheng_compiler/bin/bisheng" \
+         "$A/x86_64-linux/ccec_compiler/bin/bisheng" \
+         "$A/compiler/ccec_compiler/bin/bisheng"; do
+    [ -x "$b" ] && { DEV_BISHENG=$b; break; }
+done
+[ -n "$DEV_BISHENG" ] || {
+    echo "[env] 在 ${A:-<未设置>} 里找不到 bisheng 编译器。" >&2
+    echo "      请 export ASCEND_HOME=<CANN 根目录>（含 bisheng 的那一层）" >&2
     exit 1; }
 export ASCEND_HOME=$A
 export ASCEND_HOME_PATH=$A                    # bisheng 只认这个变量
-export DEV_BISHENG=$A/tools/bisheng_compiler/bin/bisheng
+export DEV_BISHENG
 
-# ---------- 2. 芯片型号（有卡时自动识别）----------
-if [ -z "$SOC_VERSION" ] && command -v npu-smi >/dev/null 2>&1; then
+# ---------- 3. 芯片型号 ----------
+if [ -z "${SOC_VERSION:-}" ] && command -v npu-smi >/dev/null 2>&1; then
     d=$(npu-smi info 2>/dev/null | grep -oE "9[15]0[A-Za-z]*_[0-9A-Za-z]+|910B[0-9]|310P[0-9]|310B[0-9]" | head -1)
     [ -n "$d" ] && SOC_VERSION=$d
 fi
 SOC_VERSION=${SOC_VERSION:-Ascend950PR_950z}
 export SOC_VERSION
 
-# ---------- 3. 芯片 -> dav 编号（--npu-arch 的取值，也决定仿真器目录）----------
+# ---------- 4. 芯片 -> 架构代数 / dav 编号 ----------
+#   GEN   : kernel 里走哪套 CCE 写法（c310 / c220）
+#   ARCH  : CANN >= 9 的 --npu-arch 取值
+#   LEGACY: CANN 8.x 的 --cce-aicore-arch 取值
 case "$SOC_VERSION" in
-  Ascend950PR*|Ascend950DT*) DEV_ARCH=dav-3510 ;;   # arch35，__NPU_ARCH__=3510
-  Ascend910B*|Ascend910_93*) DEV_ARCH=dav-2201 ;;   # arch22，__NPU_ARCH__=2201
-  Ascend310B*)               DEV_ARCH=dav-3002 ;;
-  Ascend310P*|Ascend610*|Ascend910A|Ascend910ProA|Ascend910ProB|Ascend910PremiumA)
-                             DEV_ARCH=dav-2002 ;;
-  Kirin9030*)                DEV_ARCH=dav-3113 ;;
-  *) echo "[env] 未知芯片: $SOC_VERSION（例: Ascend950PR_950z / Ascend910B3 / Ascend310P3）" >&2; exit 1 ;;
+  Ascend950PR*|Ascend950DT*)
+      GEN=c310; ARCH=dav-3510; LEGACY=dav-c310-vec ;;
+  Ascend910B*|Ascend910_93*)
+      GEN=c220; ARCH=dav-2201; LEGACY=dav-c220-vec ;;
+  *)
+      echo "[env] 不支持的芯片: $SOC_VERSION" >&2
+      echo "      本工程 kernel 只实现了 C310（950PR/950DT）和 C220（910B/910_93）两代；" >&2
+      echo "      310P/310B（M200/M300）的 UB 是默认 Local Memory，写法不同，需要另写一份。" >&2
+      exit 1 ;;
 esac
-export DEV_ARCH
+export GEN ARCH LEGACY
 
-# ---------- 4. 派生路径 ----------
-DEV_SIM_LIBS=$A/tools/simulator/${DEV_ARCH//-/_}/lib          # 例: tools/simulator/dav_3510/lib
+# ---------- 5. 工具链版本 -> 编译器参数风格 ----------
+# 9.x 起用 --npu-arch + --asc-aicore-lang；8.x 只有 -x cce + --cce-aicore-arch
+# 直接问编译器自己支持哪个参数，比读版本号可靠（8.x 各 RC 之间也有差异）
+if "$DEV_BISHENG" --help 2>&1 | grep -q -- '--npu-arch'; then
+    FLAG_STYLE=npu-arch
+    CCE_FLAGS=(--npu-arch="$ARCH" --asc-aicore-lang)
+else
+    FLAG_STYLE=cce-aicore-arch
+    CCE_FLAGS=(-x cce --cce-aicore-arch="$LEGACY")
+fi
+export FLAG_STYLE
+
+# 版本号：8.x 的 version.info 里 Version 是内部号（如 7.7.0.1.238），版本在 version_dir；9.x 反过来
+_ver_dir=$(sed -n 's/^version_dir=//p' "$A/compiler/version.info" 2>/dev/null | head -1)
+_ver=$(sed -n 's/^Version=//p' "$A/compiler/version.info" 2>/dev/null | head -1)
+case "$_ver_dir" in
+  [0-9]*.[0-9]*) CANN_VERSION=$_ver_dir ;;
+  *)             CANN_VERSION=${_ver:-unknown} ;;
+esac
+[ -z "$CANN_VERSION" ] && [ -f "$A/version.cfg" ] && CANN_VERSION=$(head -1 "$A/version.cfg")
+export CANN_VERSION=${CANN_VERSION:-unknown}
+
+# 950 只有 CANN >= 9.0 认识，8.x 的工具链连 dav 编号都没有
+if [ "$GEN" = c310 ] && [ "$FLAG_STYLE" != npu-arch ]; then
+    echo "[env] CANN $CANN_VERSION 不支持 $SOC_VERSION（950 系列需要 CANN >= 9.0）" >&2
+    echo "      当前工具链只认 8.x 参数；请装 CANN 9.x，或 export SOC_VERSION=Ascend910B3 换用 910B 分支" >&2
+    exit 1
+fi
+
+# ---------- 6. 头文件 / 库路径 ----------
+CCE_INC=()
+for d in "$A/include" "$A/include/base" "$A/x86_64-linux/include"; do
+    [ -d "$d" ] && CCE_INC+=(-I"$d")
+done
+export CCE_INC
+
+# 宿主（ACL）库目录：真实库在前，stub 在后（8.x 的 devlib 里是 stub，只能用于链接）
+HOST_LIBS=()
+for d in "$A/lib64" "$A/runtime/lib64" "$A/x86_64-linux/lib64" "$A/fwkacllib/lib64" "$A/x86_64-linux/devlib"; do
+    [ -d "$d" ] && HOST_LIBS+=(-L"$d")
+done
+HOST_LIBS+=(-lascendcl)
+export HOST_LIBS
+
+# 仿真器库：9.x 按 dav 编号分目录，8.x 按芯片名分目录
+DEV_SIM_LIBS=
+for d in "$A/tools/simulator/${ARCH//-/_}/lib" "$A/x86_64-linux/simulator/$SOC_VERSION/lib"; do
+    [ -d "$d" ] && { DEV_SIM_LIBS=$d; break; }
+done
 export DEV_SIM_LIBS
-[ -d "$DEV_SIM_LIBS" ] || {
-    echo "[env] 当前 CANN 没有 $DEV_ARCH 的仿真器（$DEV_SIM_LIBS）。可用：" >&2
-    ls "$A/tools/simulator" 2>/dev/null | grep dav_ | sed 's/^/    /' >&2
+[ -n "$DEV_SIM_LIBS" ] || {
+    echo "[env] 当前 CANN 没有 $SOC_VERSION 的仿真器" >&2
+    echo "      找过: tools/simulator/${ARCH//-/_}/lib、x86_64-linux/simulator/$SOC_VERSION/lib" >&2
     exit 1; }
+
+# 运行时的动态库搜索路径：真机只用宿主库，仿真再加上 camodel
+HOST_LD_PATH=$(echo "${HOST_LIBS[@]}" | tr ' ' '\n' | sed -n 's/^-L//p' | paste -sd:)
+export HOST_LD_PATH
+export SIM_LD_PATH=$DEV_SIM_LIBS:$HOST_LD_PATH

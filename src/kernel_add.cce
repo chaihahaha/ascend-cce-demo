@@ -2,29 +2,45 @@
  * 手写 CCE 算子：Add  z = x + y
  * dtype: half(fp16)，shape: (8, 2048)，ND，8 个 AI Core，每核 2048 个元素
  *
- * 这是达芬奇 CCE C（不是 Ascend C 的 TPipe/TQue/LocalTensor 那套封装）：
- *   GM -> UB : copy_gm_to_ubuf_align_v2   (MTE2)
- *   向量加法 : vlds 从 UB 取到向量寄存器 -> vadd -> vsts 存回 UB   (V)
- *   UB -> GM : copy_ubuf_to_gm_align_v2   (MTE3)
+ * 这是达芬奇 CCE C（不是 Ascend C 的 TPipe/TQue/LocalTensor 那套封装）。两代芯片的向量编程模型不同，
+ * 这里用 __CCE_AICORE__ 区分（由编译器按 --npu-arch 给，不要手传）：
  *
- * 三个 CCE 层面的硬性约定（不满足直接编不过）：
- *   1. 向量指令必须写在 __VEC_SCOPE__ { } 里（编译器据此做 SIMD 指令映射）；
- *      __VEC_SCOPE__ 内的循环变量必须是 uint16_t。
- *   2. 纯向量核函数要标 __vector__（aicore 属性 aiv），只编进 AIV，不走 Cube 那一遍。
- *   3. UB 上/下行搬运走 align_v2 系列，长度和 stride 都以字节为单位。
+ *   C310 = 950PR/950DT（dav-3510，__CCE_AICORE__=310）
+ *     搬运: copy_gm_to_ubuf_align_v2 / copy_ubuf_to_gm_align_v2
+ *     计算: __VEC_SCOPE__ { vlds -> vadd -> vsts }（寄存器级）
+ *     约束: 向量指令必须在 __VEC_SCOPE__ 内，且其循环变量必须是 uint16_t
  *
- * 编译：bisheng --asc-aicore-lang --npu-arch=dav-3510（等价 bisheng -x cce ...）
+ *   C220 = 910B/910_93（dav-2201，__CCE_AICORE__=220）
+ *     搬运: copy_gm_to_ubuf / copy_ubuf_to_gm
+ *     计算: set_vector_mask + vadd(dst, src0, src1, repeat, ...)（直接对 UB 指针）
+ *     无 __VEC_SCOPE__（那是 arch35 才有的宏）
+ *
+ * 编译：bisheng 参数由 env.sh 按工具链版本给出（CANN 9.x / 8.x 写法不同）
  */
 #include <cstdint>
+
+// 8.x 的编译器不预定义 __aicore__ / __vector__：8.x 用旧的 [aicore] 属性，
+// 且 --cce-aicore-arch=dav-*-vec 已经指定了向量核，不需要额外标记。
+// 9.x（--npu-arch=...）会自动给这两个宏，下面的 #ifndef 不会生效。
+#ifndef __aicore__
+#define __aicore__ [aicore]
+#define __vector__
+#endif
+
+// 下面只有 C310 / C220 两套实现，别的一代直接拦住，避免编出一个错的产物
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 300 || __CCE_AICORE__ == 200)
+#error "本 kernel 只实现了 C310（950PR/950DT）与 C220（910B/910_93）；M200/M300 的 UB 模型不同"
+#endif
 
 constexpr int32_t TOTAL_LENGTH = 8 * 2048;                  // 元素总数
 constexpr int32_t BLOCK_NUM = 8;                            // AI Core 数
 constexpr int32_t BLOCK_LENGTH = TOTAL_LENGTH / BLOCK_NUM;  // 每核 2048 个 half
 constexpr int32_t TILE_LENGTH = 256;                        // 每块 256 个 half = 512B
 constexpr int32_t TILE_NUM = BLOCK_LENGTH / TILE_LENGTH;    // 每核 8 块
-constexpr uint32_t TILE_BYTES = TILE_LENGTH * sizeof(half); // 512B（MTE 以字节计数）
-constexpr int32_t VL = 128;                                 // 一个 f16 向量寄存器 = 128 个 half
-constexpr uint16_t ROUNDS = TILE_LENGTH / VL;               // 每块 2 个向量寄存器
+constexpr uint32_t TILE_BYTES = TILE_LENGTH * sizeof(half); // 512B（C310 的 align_v2 以字节计数）
+constexpr uint32_t TILE_BLOCKS = TILE_BYTES / 32;           // 16 个 32B 块（C220 的 copy_* 以 32B 为单位）
+constexpr int32_t VL = 128;                                 // C310 一个 f16 向量寄存器 = 128 个 half
+constexpr uint16_t ROUNDS = TILE_LENGTH / VL;               // C310 每块 2 个向量寄存器
 
 extern "C" __global__ __aicore__ __vector__ void add_custom(
     __gm__ uint8_t* xPtr, __gm__ uint8_t* yPtr, __gm__ uint8_t* zPtr)
@@ -34,12 +50,14 @@ extern "C" __global__ __aicore__ __vector__ void add_custom(
     __gm__ half* yGm = (__gm__ half*)yPtr + get_block_idx() * BLOCK_LENGTH;
     __gm__ half* zGm = (__gm__ half*)zPtr + get_block_idx() * BLOCK_LENGTH;
 
-    // 片上 UB，由编译器分配地址
-    __ubuf__ half xUb[TILE_LENGTH];
-    __ubuf__ half yUb[TILE_LENGTH];
-    __ubuf__ half zUb[TILE_LENGTH];
+    // 片上 UB 上的三块 tile，用显式 UB 偏移（UB 地址空间从 0 开始）：
+    // 8.x 的编译器不允许 __ubuf__ 数组，只接受 __ubuf__ 指针，这样两代工具链都能编。
+    __ubuf__ half* xUb = (__ubuf__ half*)0;
+    __ubuf__ half* yUb = (__ubuf__ half*)(TILE_BYTES);
+    __ubuf__ half* zUb = (__ubuf__ half*)(2 * TILE_BYTES);
 
     for (int32_t i = 0; i < TILE_NUM; i++) {
+#if __CCE_AICORE__ == 310
         // ① MTE2：GM -> UB
         copy_gm_to_ubuf_align_v2(xUb, xGm + i * TILE_LENGTH, 0, 1, TILE_BYTES, 0, 0,
                                  true, 0, TILE_BYTES, TILE_BYTES);
@@ -66,5 +84,23 @@ extern "C" __global__ __aicore__ __vector__ void add_custom(
         copy_ubuf_to_gm_align_v2((__gm__ void*)(zGm + i * TILE_LENGTH), (__ubuf__ void*)zUb, 0,
                                  1, TILE_BYTES, 0, TILE_BYTES, TILE_BYTES);
         pipe_barrier(PIPE_ALL);
+#else
+        // ① MTE2：GM -> UB（lenBurst 单位是 32B）
+        copy_gm_to_ubuf(xUb, xGm + i * TILE_LENGTH, 0, 1, TILE_BLOCKS, 0, 0);
+        copy_gm_to_ubuf(yUb, yGm + i * TILE_LENGTH, 0, 1, TILE_BLOCKS, 0, 0);
+        pipe_barrier(PIPE_ALL);
+
+        // ② V：UB 上直接做向量加法（计数模式掩码 + 1 个 repeat）
+        set_mask_count();
+        set_vector_mask(0, TILE_LENGTH);
+        vadd(zUb, xUb, yUb, 1, 1, 1, 1, 8, 8, 8);
+        set_mask_norm();
+        set_vector_mask((uint64_t)-1, (uint64_t)-1);
+
+        pipe_barrier(PIPE_ALL);
+        // ③ MTE3：UB -> GM
+        copy_ubuf_to_gm(zGm + i * TILE_LENGTH, zUb, 0, 1, TILE_BLOCKS, 0, 0);
+        pipe_barrier(PIPE_ALL);
+#endif
     }
 }
