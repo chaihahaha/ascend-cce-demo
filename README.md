@@ -74,8 +74,6 @@ ascend-cce-demo/
 ├── run_sim.sh              # camodel 仿真运行（无需硬件）
 ├── run_npu.sh              # 真机运行（需要 NPU + 驱动）
 ├── check_env.sh            # 真机环境自检：驱动/设备/库解析 + 最小 ACL 冒烟
-├── CMakeLists.txt          # 官方 CMake 路线（LANGUAGE ASC，需 CANN >= 9.0）
-├── cmake_build.sh          # sim / npu 两种模式
 └── .gitignore              # 忽略构建产物与 dump
 ```
 
@@ -139,12 +137,16 @@ SOC_VERSION=Ascend910B3 ./build_npu_target.sh --sim && SOC_VERSION=Ascend910B3 .
 ASCEND_HOME=~/Ascend/ascend-toolkit/8.1.RC1 SOC_VERSION=Ascend910B3 ./build_npu_target.sh --sim
 ```
 
-**官方 CMake 路线**（需 CANN ≥ 9.0，8.x 没有 `find_package(ASC)`）
+**为什么没有 CMake 路线**
 
-```bash
-./cmake_build.sh sim     # 配置 + 编译 + 运行，产物在 build-cmake-sim/
-./cmake_build.sh npu     # 真机模式，产物在 build-cmake-npu/demo
-```
+CANN 9.x 确实带 `find_package(ASC)`（`LANGUAGE ASC` + `CMAKE_ASC_RUN_MODE=sim|npu`），
+但 8.x 没有这套 CMake 模块，同一份 `CMakeLists.txt` 在 8.1 上连配置都过不去。
+两套构建各自维护一套编译参数，迟早会漂移（本工程早期的 CMake 脚本就因为 8.x 缺 `FindASC.cmake`
+而只能跑一半）。本工程只有一个 `build_npu_target.sh`，直接调 bisheng，8.x / 9.x 共用一套逻辑。
+
+需要 CMake 集成的，`git log` 里的 `cmake_build.sh`（commit `f33d4cf` 之前）可以直接取用，
+或参考 `CMakeLists.txt` 的要点：`set_source_files_properties(src/main_npu.cpp PROPERTIES LANGUAGE ASC)`
++ `target_compile_options(... --asc-aicore-lang)` + `CMAKE_ASC_ARCHITECTURES=$ARCH`。
 
 ---
 
@@ -267,5 +269,5 @@ unset LD_LIBRARY_PATH; source $ASCEND_HOME_PATH/set_env.sh   # 用干净的库�
 
 ## 11. 构建与仿真产物
 
-`.gitignore` 已挡住 `build/`、`build-cmake-*/`、`out/`、`core*.dump`、`cceprint/` 等构建与仿真产物，
-仓库里只有源码和脚本；`run_sim.sh` / `cmake_build.sh sim` 产生的 dump 都落在 `out/`。
+`.gitignore` 已挡住 `build/`、`out/`、`core*.dump`、`cceprint/` 等构建与仿真产物，
+仓库里只有源码和脚本；`run_sim.sh` 产生的 dump 都落在 `out/`。
