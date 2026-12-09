@@ -1,0 +1,70 @@
+/**
+ * 手写 CCE 算子：Add  z = x + y
+ * dtype: half(fp16)，shape: (8, 2048)，ND，8 个 AI Core，每核 2048 个元素
+ *
+ * 这是达芬奇 CCE C（不是 Ascend C 的 TPipe/TQue/LocalTensor 那套封装）：
+ *   GM -> UB : copy_gm_to_ubuf_align_v2   (MTE2)
+ *   向量加法 : vlds 从 UB 取到向量寄存器 -> vadd -> vsts 存回 UB   (V)
+ *   UB -> GM : copy_ubuf_to_gm_align_v2   (MTE3)
+ *
+ * 三个 CCE 层面的硬性约定（不满足直接编不过）：
+ *   1. 向量指令必须写在 __VEC_SCOPE__ { } 里（编译器据此做 SIMD 指令映射）；
+ *      __VEC_SCOPE__ 内的循环变量必须是 uint16_t。
+ *   2. 纯向量核函数要标 __vector__（aicore 属性 aiv），只编进 AIV，不走 Cube 那一遍。
+ *   3. UB 上/下行搬运走 align_v2 系列，长度和 stride 都以字节为单位。
+ *
+ * 编译：bisheng --asc-aicore-lang --npu-arch=dav-3510（等价 bisheng -x cce ...）
+ */
+#include <cstdint>
+
+constexpr int32_t TOTAL_LENGTH = 8 * 2048;                  // 元素总数
+constexpr int32_t BLOCK_NUM = 8;                            // AI Core 数
+constexpr int32_t BLOCK_LENGTH = TOTAL_LENGTH / BLOCK_NUM;  // 每核 2048 个 half
+constexpr int32_t TILE_LENGTH = 256;                        // 每块 256 个 half = 512B
+constexpr int32_t TILE_NUM = BLOCK_LENGTH / TILE_LENGTH;    // 每核 8 块
+constexpr uint32_t TILE_BYTES = TILE_LENGTH * sizeof(half); // 512B（MTE 以字节计数）
+constexpr int32_t VL = 128;                                 // 一个 f16 向量寄存器 = 128 个 half
+constexpr uint16_t ROUNDS = TILE_LENGTH / VL;               // 每块 2 个向量寄存器
+
+extern "C" __global__ __aicore__ __vector__ void add_custom(
+    __gm__ uint8_t* xPtr, __gm__ uint8_t* yPtr, __gm__ uint8_t* zPtr)
+{
+    // 按核切分 GM
+    __gm__ half* xGm = (__gm__ half*)xPtr + get_block_idx() * BLOCK_LENGTH;
+    __gm__ half* yGm = (__gm__ half*)yPtr + get_block_idx() * BLOCK_LENGTH;
+    __gm__ half* zGm = (__gm__ half*)zPtr + get_block_idx() * BLOCK_LENGTH;
+
+    // 片上 UB，由编译器分配地址
+    __ubuf__ half xUb[TILE_LENGTH];
+    __ubuf__ half yUb[TILE_LENGTH];
+    __ubuf__ half zUb[TILE_LENGTH];
+
+    for (int32_t i = 0; i < TILE_NUM; i++) {
+        // ① MTE2：GM -> UB
+        copy_gm_to_ubuf_align_v2(xUb, xGm + i * TILE_LENGTH, 0, 1, TILE_BYTES, 0, 0,
+                                 true, 0, TILE_BYTES, TILE_BYTES);
+        copy_gm_to_ubuf_align_v2(yUb, yGm + i * TILE_LENGTH, 0, 1, TILE_BYTES, 0, 0,
+                                 true, 0, TILE_BYTES, TILE_BYTES);
+        pipe_barrier(PIPE_ALL);
+
+        // ② V：寄存器级向量加法
+        __VEC_SCOPE__
+        {
+            for (uint16_t r = 0; r < ROUNDS; r++) {
+                vector_f16 xReg, yReg, zReg;
+                uint32_t n = VL;
+                vector_bool mask = plt_b16(n, POST_UPDATE);   // 打开 VL 个 lane
+                vlds(xReg, xUb + r * VL, 0, NORM);
+                vlds(yReg, yUb + r * VL, 0, NORM);
+                vadd(zReg, xReg, yReg, mask, MODE_ZEROING);
+                vsts(zReg, zUb + r * VL, 0, NORM_B16, mask);
+            }
+        }
+
+        pipe_barrier(PIPE_ALL);
+        // ③ MTE3：UB -> GM
+        copy_ubuf_to_gm_align_v2((__gm__ void*)(zGm + i * TILE_LENGTH), (__ubuf__ void*)zUb, 0,
+                                 1, TILE_BYTES, 0, TILE_BYTES, TILE_BYTES);
+        pipe_barrier(PIPE_ALL);
+    }
+}

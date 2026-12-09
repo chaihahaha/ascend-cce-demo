@@ -1,0 +1,11 @@
+# 构建产物
+build/
+build-cmake-*/
+# 运行产物（camodel dump）
+out/
+core*.dump
+profile_*.toml
+stub_reg.log
+simlog/
+npuchk/
+cceprint/
