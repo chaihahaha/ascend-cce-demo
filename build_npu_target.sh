@@ -34,8 +34,6 @@ else
 fi
 
 # ② 宿主可执行程序：kernel 已标 __vector__，只走 AIV
-EXTRA_RT=()
-[ "$FLAG_STYLE" = cce-aicore-arch ] && EXTRA_RT=(-lruntime)   # 8.x 的真机桩走老 rt* 接口
 case "$MODE" in
   dev) ;;
   sim)
@@ -46,7 +44,7 @@ case "$MODE" in
     echo "[build] $OUT/add_npu_sim（camodel 仿真，无需硬件）" ;;
   npu)
     "$DEV_BISHENG" "${COMMON[@]}" "$DIR/src/main_npu.cpp" -o "$OUT/add_npu" \
-        "${HOST_LIBS[@]}" "${EXTRA_RT[@]}"
-    echo "[build] $OUT/add_npu（真机；运行时需要 source \$ASCEND_HOME_PATH/set_env.sh）" ;;
+        "${HOST_LIBS_NPU[@]}"
+    echo "[build] $OUT/add_npu（真机；运行前 source \$ASCEND_HOME_PATH/set_env.sh，再 ./run_npu.sh）" ;;
 esac
 echo "[build] done"

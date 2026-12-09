@@ -73,6 +73,7 @@ ascend-cce-demo/
 ├── build_npu_target.sh     # 编译：设备码 / 仿真可执行 / 真机可执行
 ├── run_sim.sh              # camodel 仿真运行（无需硬件）
 ├── run_npu.sh              # 真机运行（需要 NPU + 驱动）
+├── check_env.sh            # 真机环境自检：驱动/设备/库解析 + 最小 ACL 冒烟
 ├── CMakeLists.txt          # 官方 CMake 路线（LANGUAGE ASC，需 CANN >= 9.0）
 ├── cmake_build.sh          # sim / npu 两种模式
 └── .gitignore              # 忽略构建产物与 dump
@@ -118,6 +119,18 @@ RESULT: PASS
 | `./build_npu_target.sh` | `build/add_kernel_<arch>.o` | 只出设备目标码，检查 `.aicore_binary` 段 |
 | `./build_npu_target.sh --sim` | `build/add_npu_sim` | 链接 camodel，`./run_sim.sh` 在 x86 上跑 |
 | `./build_npu_target.sh --npu` | `build/add_npu` | 链接真实 ACL 运行时，`./run_npu.sh` 上板 |
+
+**真机完整流程**
+
+```bash
+source $ASCEND_HOME_PATH/set_env.sh      # 或者用你自己的 CANN 路径
+./build_npu_target.sh --npu
+./check_env.sh                           # 先自检：驱动 / 设备 / 库解析 / 最小 ACL 冒烟
+./run_npu.sh
+```
+
+`check_env.sh` 会打印工具链、驱动版本、`/dev/davinci*`、`add_npu` 的库解析，并编译运行一个
+只有 `aclInit` / `aclrtSetDevice` / `aclrtGetSocName` 的 20 行程序。**如果这个程序也失败，就与 kernel 无关**。
 
 **换芯片 / 换工具链**（不用改脚本）
 
@@ -211,7 +224,32 @@ kernel 侧用 `__CCE_AICORE__` 分两套实现（见下节），8.x/9.x 都能�
 
 ---
 
-## 9. 换机器要改什么
+## 9. 真机排错（aclInit / aclrtSetDevice 失败）
+
+`aclInit` 失败时 kernel 还没开始跑，问题一定在**库、驱动或容器环境**，与 CCE 代码无关。
+先跑 `./check_env.sh`，再对照下表。
+
+| 错误码 | 含义 | 常见原因与处理 |
+|---|---|---|
+| `500000` | `ACL_ERROR_INTERNAL_ERROR`（通用内部错误） | ① `LD_LIBRARY_PATH` 里混进 CANN 的**链接桩**（`x86_64-linux/devlib` 下 `libascend_hal.so` 只有 46KB，真库来自驱动包）→ 只 `source set_env.sh`，别再手动加 devlib；② 驱动包没装或与 CANN 版本不匹配；③ 容器没映射 `/dev/davinci*` |
+| `500004` | `ACL_ERROR_DRV_FAILURE` | 驱动/固件异常，`npu-smi info` 通常也会报错 |
+| `507008` | `ACL_ERROR_RT_SOC_VERSION` | 编译用的 `SOC_VERSION` 与实卡不一致（如编成 950PR 却插 910B），用实卡型号重编 |
+| `107000` | `ACL_ERROR_RT_PARAM_INVALID` | `aclrtSetDevice` 的设备号越界（多卡机器 `npu-smi info` 看实际 ID） |
+| `libascend_hal.so: cannot open` | 驱动库找不到 | 驱动没装，或 `/etc/ld.so.conf.d/` 里没有 driver 路径（重装驱动包会写） |
+
+排查顺序（每一步都能独立排除一类问题）：
+
+```bash
+npu-smi info                                   # 驱动 + 固件 + 卡是否正常
+cat /usr/local/Ascend/driver/version.info      # 驱动版本，需与 CANN 主版本匹配
+ls /dev/davinci*                               # 容器里没有就加 --device=/dev/davinci0 ...
+unset LD_LIBRARY_PATH; source $ASCEND_HOME_PATH/set_env.sh   # 用干净的库路径
+./check_env.sh                                 # 冒烟程序仍失败 = 环境问题
+```
+
+---
+
+## 10. 换机器要改什么
 
 | 情况 | 要做的事 |
 |---|---|
@@ -222,7 +260,7 @@ kernel 侧用 `__CCE_AICORE__` 分两套实现（见下节），8.x/9.x 都能�
 
 ---
 
-## 10. 构建与仿真产物
+## 11. 构建与仿真产物
 
 `.gitignore` 已挡住 `build/`、`build-cmake-*/`、`out/`、`core*.dump`、`cceprint/` 等构建与仿真产物，
 仓库里只有源码和脚本；`run_sim.sh` / `cmake_build.sh sim` 产生的 dump 都落在 `out/`。

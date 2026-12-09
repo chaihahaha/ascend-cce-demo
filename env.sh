@@ -102,6 +102,10 @@ for d in "$A/lib64" "$A/runtime/lib64" "$A/x86_64-linux/lib64" "$A/fwkacllib/lib
 done
 HOST_LIBS+=(-lascendcl)
 export HOST_LIBS
+# 真机额外要老 rt* 接口（8.x 的 <<<>>> 桩用 rtFunctionRegister）
+HOST_LIBS_NPU=("${HOST_LIBS[@]}")
+[ "$FLAG_STYLE" = cce-aicore-arch ] && HOST_LIBS_NPU+=(-lruntime)
+export HOST_LIBS_NPU
 
 # 仿真器库：9.x 按 dav 编号分目录，8.x 按芯片名分目录
 DEV_SIM_LIBS=
@@ -114,7 +118,17 @@ export DEV_SIM_LIBS
     echo "      找过: tools/simulator/${ARCH//-/_}/lib、x86_64-linux/simulator/$SOC_VERSION/lib" >&2
     exit 1; }
 
-# 运行时的动态库搜索路径：真机只用宿主库，仿真再加上 camodel
-HOST_LD_PATH=$(echo "${HOST_LIBS[@]}" | tr ' ' '\n' | sed -n 's/^-L//p' | paste -sd:)
-export HOST_LD_PATH
-export SIM_LD_PATH=$DEV_SIM_LIBS:$HOST_LD_PATH
+# 运行时的动态库搜索路径：真机只用宿主真实库（绝不放 devlib 里的链接桩），仿真再加上 camodel
+HOST_RUN_DIRS=()
+for d in "$A/runtime/lib64" "$A/lib64" "$A/x86_64-linux/lib64"; do
+    [ -d "$d" ] && HOST_RUN_DIRS+=("$d")
+done
+export HOST_RUN_PATH=$(printf '%s\n' "${HOST_RUN_DIRS[@]}" | paste -sd:)
+# 仿真要链到链接桩（camodel 提供实现），真机不能带：桩库会把驱动真库顶掉
+SIM_STUB_DIRS=()
+for d in "$A/x86_64-linux/devlib" "$A/devlib" "$A/fwkacllib/lib64"; do
+    [ -d "$d" ] && SIM_STUB_DIRS+=("$d")
+done
+_sim_extra=
+[ ${#SIM_STUB_DIRS[@]} -gt 0 ] && _sim_extra=:$(printf '%s\n' "${SIM_STUB_DIRS[@]}" | paste -sd:)
+export SIM_LD_PATH=$DEV_SIM_LIBS:$HOST_RUN_PATH$_sim_extra
