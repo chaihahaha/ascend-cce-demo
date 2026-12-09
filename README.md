@@ -162,6 +162,27 @@ CANN 9.x 确实带 `find_package(ASC)`（`LANGUAGE ASC` + `CMAKE_ASC_RUN_MODE=si
 `<<<>>>` 是 bisheng 的 kernel launch 语法，`main_npu.cpp` 里没有任何 Ascend C 头文件，
 只 `#include "kernel_add.cce"` + `acl/acl.h`。
 
+**`build/add_kernel_<arch>.o` 并不参与链接。** 它是同一份 kernel 单独再编一遍的产物，只用来肉眼确认
+`.aicore_binary` 存在、有多大。真正的链路是一次调用完成：
+
+```bash
+bisheng ... src/main_npu.cpp -o build/add_npu      # kernel 被 #include 进来，同一次编译里处理
+```
+
+这一个命令同时产出三样东西：
+
+1. 宿主的 `main()`（ACL 调用）；
+2. 设备机器码，作为 `.aicore_binary` 段嵌进可执行文件；
+3. 宿主侧的 `add_custom` 下发桩（反汇编里就是 `call __cce_rtKernelEagerLaunch`）。
+
+所以可执行文件里 `nm` 能看到 `T add_custom`，`readelf -S` 能看到 `.aicore_binary`（两者大小与独立
+`.o` 里的一致，因为是同一份源码编出来的）。
+
+想做"设备码和宿主彻底分开"也可以：设备侧用 `--cce-aicore-only` 编出纯二进制，宿主侧不 `#include`
+kernel，改用 `aclrtBinaryLoadFromData` 载入 + `aclrtBinaryGetFunction("add_custom")` 取函数 +
+`aclrtLaunchKernel` 下发。本工程没走这条路，是因为它要多一层二进制提取和注册代码，对验证
+"这份 CCE 能不能编、能不能跑"没有额外价值。
+
 ---
 
 ## 6. 8.x 与 9.x 的差异（`env.sh` 已自动处理）

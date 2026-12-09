@@ -26,10 +26,10 @@ echo "[build] SOC=$SOC_VERSION  架构=$ARCH  代数=$GEN  参数风格=$FLAG_ST
 # ① 设备目标码：手写 CCE -> Davinci 机器码
 "$DEV_BISHENG" "${COMMON[@]}" -c "$DIR/src/kernel_add.cce" -o "$OBJ"
 if readelf -S "$OBJ" | grep -q aicore_binary; then
-    echo "[build] 设备目标码内嵌在 x86 ELF 的 .aicore_binary 段里："
+    echo "[build] 另编一份独立设备目标码（只看，不参与下面链接）："
     readelf -S "$OBJ" | grep -A1 aicore_binary | head -2
 else
-    echo "[build] 8.x 这里出的是 relocatable 设备码，.aicore_binary 在最终可执行文件里："
+    echo "[build] 独立设备目标码（8.x 是 relocatable，只看，不参与下面链接）："
     readelf -S "$OBJ" | grep -E "aicore" | head -2
 fi
 
