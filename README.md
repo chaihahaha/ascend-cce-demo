@@ -105,7 +105,7 @@ cd ascend-cce-demo
 **预期输出（运行，略去 camodel 的 `[DRVSTUB_LOG]` 刷屏）**
 
 ```
-[NPU 仿真] 下发 add_custom kernel, blockDim=8
+[NPU] 下发 add_custom kernel, blockDim=8, SoC=Ascend950PR_9589    # 真机上这里打印实卡型号
 z[0]=0.0000  z[1]=0.7500  z[16383]=6.7500
 最大绝对误差 = 0.000000, 超阈值元素数 = 0
 [INFO] Total tick: 10831          # 每次略有波动
@@ -221,6 +221,11 @@ kernel 侧用 `__CCE_AICORE__` 分两套实现（见下节），8.x/9.x 都能�
 
 有卡时 `env.sh` 会从 `npu-smi info` 自动取芯片名；无卡时默认 `Ascend950PR_950z`。
 310P / 310B（M200 / M300）的 UB 是默认 Local Memory，写法不同，本工程会直接报错说明而不是编出一个坏产物。
+
+> **950 的细分型号（`950z` / `957b` / `9589` …）共用 `dav-3510`**，编出来的设备码可以互跑。
+> 程序启动时会打印实际运行的芯片（`aclrtGetSocName()`），例如真机上 `SoC=Ascend950PR_957b`、
+> camodel 上 `SoC=Ascend950PR_9589`（那是仿真器自己的标签）。想让日志型号与实卡完全一致，就
+> `SOC_VERSION=Ascend950PR_957b` 重编，产物内容不变。
 
 ---
 

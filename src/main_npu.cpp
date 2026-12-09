@@ -47,7 +47,8 @@ int main()
     CHECK_ACL(aclrtMemcpy(x, byteSize, xHost, byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
     CHECK_ACL(aclrtMemcpy(y, byteSize, yHost, byteSize, ACL_MEMCPY_HOST_TO_DEVICE));
 
-    printf("[NPU 仿真] 下发 add_custom kernel, blockDim=%d\n", BLOCK_NUM);
+    const char* soc = aclrtGetSocName();       // 实际跑在哪种芯片上（camodel 会给它自己的标签）
+    printf("[NPU] 下发 add_custom kernel, blockDim=%d, SoC=%s\n", BLOCK_NUM, soc ? soc : "unknown");
     add_custom<<<BLOCK_NUM, nullptr, stream>>>(x, y, z);
     CHECK_ACL(aclrtSynchronizeStream(stream));
 

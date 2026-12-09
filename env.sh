@@ -36,7 +36,10 @@ export DEV_BISHENG
 
 # ---------- 3. 芯片型号 ----------
 if [ -z "${SOC_VERSION:-}" ] && command -v npu-smi >/dev/null 2>&1; then
-    d=$(npu-smi info 2>/dev/null | grep -oE "9[15]0[A-Za-z]*_[0-9A-Za-z]+|910B[0-9]|310P[0-9]|310B[0-9]" | head -1)
+    info=$(npu-smi info 2>/dev/null)
+    d=$(echo "$info" | grep -oE "9[15]0[A-Za-z]*_[0-9A-Za-z]+|910B[0-9]|310P[0-9]|310B[0-9]" | head -1)
+    # npu-smi 常把芯片名和型号分开打印（如 950PR / 957b），抓不到完整名字时归到同代默认型号
+    [ -z "$d" ] && echo "$info" | grep -q "950PR" && d=Ascend950PR_950z
     [ -n "$d" ] && SOC_VERSION=$d
 fi
 SOC_VERSION=${SOC_VERSION:-Ascend950PR_950z}
